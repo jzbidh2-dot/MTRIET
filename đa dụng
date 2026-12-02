@@ -1,0 +1,1141 @@
+-- Move Hub V6: Floating Chat Bubble + Click TP Tool + Step-Phase + Landing Check + 6th Sense + Evade Reflex + Extras
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+if playerGui:FindFirstChild("MoveHubV6") then
+	playerGui.MoveHubV6:Destroy()
+end
+
+-- ==================== CẤU HÌNH & TRẠNG THÁI ====================
+local cfg = {
+	-- Move & Phase
+	fly = false,
+	flySpeed = 50,
+	stepPhase = false,
+	stepPhaseInterval = 0.05,
+	stepPhaseSize = 2.2,
+	infJump = false,
+	autoSprint = false,
+	walkSpeed = 16,
+	jumpPower = 50,
+	dirStepDist = 12,
+
+	-- Click TP Tool
+	tpToolEnabled = false,
+	tpOneShot = true, -- true: 1 lần rồi tự tắt; false: ON/OFF liên tục
+
+	-- Landing Check
+	requireLanding = true,
+
+	-- Hitbox & Visual
+	hitboxEnabled = false,
+	hitboxSize = 10,
+	hitboxTransparency = 0.65,
+	espEnabled = false,
+	fullbright = false,
+
+	-- 6th Sense & Evade Reflex
+	sixthSense = false,
+	senseRadius = 35,
+	evadeReflex = false,
+	evadeTriggerDist = 20,
+	evadeCooldown = 1.5,
+
+	-- Extra & Fun
+	invisible = false,
+	spinFun = false,
+	antiAfk = false,
+	fov = 70,
+	checkpoint = nil,
+	menuOpen = true
+}
+
+local canEvade = true
+local lastSenseAlert = 0
+
+local function getChar()
+	return player.Character or player.CharacterAdded:Wait()
+end
+
+local function getHum(char)
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot(char)
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function notify(title, text)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {
+			Title = title,
+			Text = text,
+			Duration = 3
+		})
+	end)
+end
+
+-- ==================== KIỂM TRA CHỖ ĐÁP CHÂN & TỰ DÒ PHÍA TRƯỚC ====================
+local function getIgnoreList()
+	local ignore = {}
+	if player.Character then
+		table.insert(ignore, player.Character)
+	end
+	local hubFolder = workspace:FindFirstChild("MoveHubV6_FX")
+	if hubFolder then
+		table.insert(ignore, hubFolder)
+	end
+	return ignore
+end
+
+-- Kiểm tra vị trí đích có thoáng và có chỗ đáp chân vững bên dưới không
+local function hasValidLanding(targetPos, char)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = getIgnoreList()
+
+	-- 1. Kiểm tra khoảng trống quanh thân ở vị trí đích (tránh kẹt giữa khối đặc)
+	local headCheck = workspace:Spherecast(targetPos + Vector3.new(0, 1.5, 0), 1.15, Vector3.new(0, 0.1, 0), params)
+	if headCheck then
+		return false, nil
+	end
+
+	-- 2. Dò xuống dưới để tìm mặt đất/bề mặt có thể đáp chân
+	local downRay = workspace:Raycast(targetPos + Vector3.new(0, 2.5, 0), Vector3.new(0, -14, 0), params)
+	if not downRay then
+		return false, nil
+	end
+
+	-- Độ dốc bề mặt không quá dựng đứng
+	if downRay.Normal.Y < 0.45 then
+		return false, nil
+	end
+
+	-- Tính tọa độ đặt HumanoidRootPart phía trên mặt đất
+	local hum = getHum(char)
+	local hipHeight = (hum and hum.RigType == Enum.HumanoidRigType.R15 and hum.HipHeight > 0) and hum.HipHeight or 2.5
+	local landPos = downRay.Position + Vector3.new(0, hipHeight + 0.6, 0)
+	return true, landPos
+end
+
+-- Tự dò phía trước từ vị trí hiện tại theo hướng dir
+local function probeForward(originPos, dirVec, distance)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = getIgnoreList()
+
+	local unitDir = dirVec.Magnitude > 0 and dirVec.Unit or Vector3.new(0, 0, -1)
+	local hit = workspace:Spherecast(originPos + Vector3.new(0, 1.2, 0), 1.0, unitDir * distance, params)
+	if hit then
+		return hit.Position, hit.Distance, hit.Instance
+	end
+	return originPos + unitDir * distance, distance, nil
+end
+
+-- ==================== HIỆU ỨNG HOÀNH TRÁNG KHI DỊCH CHUYỂN ====================
+local fxFolder = workspace:FindFirstChild("MoveHubV6_FX") or Instance.new("Folder")
+fxFolder.Name = "MoveHubV6_FX"
+fxFolder.Parent = workspace
+
+local function playTeleportFX(fromPos, toPos)
+	task.spawn(function()
+		local function spawnBurst(pos, mainColor, accentColor)
+			local anchor = Instance.new("Part")
+			anchor.Anchored = true
+			anchor.CanCollide = false
+			anchor.CanTouch = false
+			anchor.CanQuery = false
+			anchor.Transparency = 1
+			anchor.Size = Vector3.new(1, 1, 1)
+			anchor.CFrame = CFrame.new(pos)
+			anchor.Parent = fxFolder
+
+			local att = Instance.new("Attachment", anchor)
+
+			local ring = Instance.new("Part")
+			ring.Anchored = true
+			ring.CanCollide = false
+			ring.CanTouch = false
+			ring.CanQuery = false
+			ring.Material = Enum.Material.Neon
+			ring.Color = mainColor
+			ring.Transparency = 0.2
+			ring.Size = Vector3.new(0.4, 0.4, 0.4)
+			ring.CFrame = CFrame.new(pos)
+			ring.Parent = fxFolder
+
+			local ringMesh = Instance.new("SpecialMesh", ring)
+			ringMesh.MeshType = Enum.MeshType.Sphere
+
+			local burst = Instance.new("ParticleEmitter")
+			burst.Color = ColorSequence.new(mainColor, accentColor)
+			burst.LightEmission = 0.85
+			burst.Size = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1.2),
+				NumberSequenceKeypoint.new(1, 0)
+			})
+			burst.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 0),
+				NumberSequenceKeypoint.new(1, 1)
+			})
+			burst.Lifetime = NumberSequence.new(0.35, 0.65)
+			burst.Speed = NumberRange.new(8, 22)
+			burst.SpreadAngle = Vector2.new(-180, 180)
+			burst.Parent = att
+			burst:Emit(28)
+
+			TweenService:Create(ring, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				Size = Vector3.new(11, 11, 11),
+				Transparency = 1
+			}):Play()
+
+			task.delay(0.8, function()
+				anchor:Destroy()
+				ring:Destroy()
+			end)
+		end
+
+		-- Tia nối giữa điểm đi và điểm đến
+		if fromPos and toPos then
+			local dist = (toPos - fromPos).Magnitude
+			if dist > 1 then
+				local beamPart = Instance.new("Part")
+				beamPart.Anchored = true
+				beamPart.CanCollide = false
+				beamPart.CanTouch = false
+				beamPart.CanQuery = false
+				beamPart.Material = Enum.Material.Neon
+				beamPart.Color = Color3.fromRGB(115, 220, 255)
+				beamPart.Transparency = 0.25
+				beamPart.Size = Vector3.new(0.35, 0.35, dist)
+				beamPart.CFrame = CFrame.lookAt(fromPos, toPos) * CFrame.new(0, 0, -dist / 2)
+				beamPart.Parent = fxFolder
+
+				TweenService:Create(beamPart, TweenInfo.new(0.3, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {
+					Size = Vector3.new(0.05, 0.05, dist),
+					Transparency = 1
+				}):Play()
+
+				task.delay(0.35, function()
+					beamPart:Destroy()
+				end)
+			end
+		end
+
+		if fromPos then
+			spawnBurst(fromPos, Color3.fromRGB(90, 165, 255), Color3.fromRGB(220, 240, 255))
+		end
+		if toPos then
+			spawnBurst(toPos, Color3.fromRGB(255, 115, 215), Color3.fromRGB(120, 255, 220))
+		end
+	end)
+end
+
+-- Hàm dịch chuyển an toàn có kiểm tra chỗ đáp chân + hiệu ứng
+local function safeTeleportTo(rawPos, silentFail)
+	local char = player.Character
+	local root = getRoot(char)
+	if not root then return false end
+
+	local finalPos = rawPos
+	if cfg.requireLanding then
+		local ok, landPos = hasValidLanding(rawPos, char)
+		if not ok then
+			if not silentFail then
+				notify("Không có chỗ đáp chân", "Đích đến không có mặt đất/chỗ đứng an toàn!")
+			end
+			return false
+		end
+		finalPos = landPos
+	end
+
+	local oldPos = root.Position
+	local look = root.CFrame.LookVector
+	root.CFrame = CFrame.lookAt(finalPos, finalPos + Vector3.new(look.X, 0, look.Z))
+	playTeleportFX(oldPos, finalPos)
+	return true
+end
+
+-- ==================== UI: BONG BÓNG + CỬA SỔ ====================
+local gui = Instance.new("ScreenGui")
+gui.Name = "MoveHubV6"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+local bubble = Instance.new("TextButton")
+bubble.Name = "ChatBubble"
+bubble.Size = UDim2.fromOffset(54, 54)
+bubble.Position = UDim2.new(0.04, 0, 0.45, 0)
+bubble.BackgroundColor3 = Color3.fromRGB(64, 115, 255)
+bubble.Text = "⚡"
+bubble.TextColor3 = Color3.fromRGB(255, 255, 255)
+bubble.Font = Enum.Font.GothamBold
+bubble.TextSize = 22
+bubble.Active = true
+bubble.Draggable = true
+bubble.Visible = false
+bubble.Parent = gui
+Instance.new("UICorner", bubble).CornerRadius = UDim.new(1, 0)
+
+local bubbleStroke = Instance.new("UIStroke")
+bubbleStroke.Color = Color3.fromRGB(190, 215, 255)
+bubbleStroke.Thickness = 2
+bubbleStroke.Parent = bubble
+
+local main = Instance.new("Frame")
+main.Name = "MainWindow"
+main.Size = UDim2.fromOffset(315, 415)
+main.Position = UDim2.new(0.06, 0, 0.16, 0)
+main.BackgroundColor3 = Color3.fromRGB(20, 23, 31)
+main.BorderSizePixel = 0
+main.Active = true
+main.Draggable = true
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(72, 84, 116)
+mainStroke.Thickness = 1.2
+mainStroke.Parent = main
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 38)
+header.BackgroundColor3 = Color3.fromRGB(30, 34, 46)
+header.BorderSizePixel = 0
+header.Parent = main
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 14)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -82, 1, 0)
+title.Position = UDim2.fromOffset(12, 0)
+title.BackgroundTransparency = 1
+title.Text = "MOVE HUB V6"
+title.TextColor3 = Color3.fromRGB(240, 244, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local function makeHeaderBtn(txt, offsetX, bg)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(26, 24)
+	b.Position = UDim2.new(1, offsetX, 0.5, -12)
+	b.BackgroundColor3 = bg
+	b.Text = txt
+	b.TextColor3 = Color3.fromRGB(255, 255, 255)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 14
+	b.Parent = header
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+	return b
+end
+
+local hideToBubbleBtn = makeHeaderBtn("●", -62, Color3.fromRGB(64, 115, 255))
+local closeAllBtn = makeHeaderBtn("×", -32, Color3.fromRGB(195, 58, 70))
+
+-- Thanh Tab (5 tab)
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -16, 0, 30)
+tabBar.Position = UDim2.fromOffset(8, 44)
+tabBar.BackgroundColor3 = Color3.fromRGB(28, 31, 41)
+tabBar.Parent = main
+Instance.new("UICorner", tabBar).CornerRadius = UDim.new(0, 8)
+
+local tabList = Instance.new("UIListLayout")
+tabList.FillDirection = Enum.FillDirection.Horizontal
+tabList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+tabList.Padding = UDim.new(0, 4)
+tabList.Parent = tabBar
+
+local pages = {}
+local tabButtons = {}
+
+local function createPage(name)
+	local page = Instance.new("ScrollingFrame")
+	page.Name = name .. "Page"
+	page.Size = UDim2.new(1, -16, 1, -84)
+	page.Position = UDim2.fromOffset(8, 80)
+	page.BackgroundTransparency = 1
+	page.ScrollBarThickness = 4
+	page.CanvasSize = UDim2.fromOffset(0, 0)
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.Visible = false
+	page.Parent = main
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = page
+
+	pages[name] = page
+	return page
+end
+
+local function selectTab(name)
+	for k, p in pairs(pages) do
+		p.Visible = (k == name)
+	end
+	for k, b in pairs(tabButtons) do
+		b.BackgroundColor3 = (k == name) and Color3.fromRGB(64, 115, 255) or Color3.fromRGB(40, 44, 58)
+	end
+end
+
+local function addTab(name, order)
+	createPage(name)
+	local btn = Instance.new("TextButton")
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(0.19, 0, 0.82, 0)
+	btn.Position = UDim2.new(0, 0, 0.09, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
+	btn.Text = name
+	btn.TextColor3 = Color3.fromRGB(240, 244, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 10
+	btn.Parent = tabBar
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+	btn.MouseButton1Click:Connect(function()
+		selectTab(name)
+	end)
+	tabButtons[name] = btn
+end
+
+addTab("TP", 1)
+addTab("Move", 2)
+addTab("Sense", 3)
+addTab("Hit/ESP", 4)
+addTab("Extra", 5)
+
+-- ==================== UI BUILDERS ====================
+local function addToggle(pageName, label, order, defaultState, onToggle)
+	local page = pages[pageName]
+	local btn = Instance.new("TextButton")
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(1, -6, 0, 32)
+	btn.BackgroundColor3 = defaultState and Color3.fromRGB(42, 138, 92) or Color3.fromRGB(38, 42, 56)
+	btn.Text = label .. (defaultState and ": ON" or ": OFF")
+	btn.TextColor3 = Color3.fromRGB(235, 240, 255)
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 11
+	btn.Parent = page
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+	local active = defaultState or false
+	local function setVisual(s)
+		active = s
+		btn.Text = label .. (active and ": ON" or ": OFF")
+		btn.BackgroundColor3 = active and Color3.fromRGB(42, 138, 92) or Color3.fromRGB(38, 42, 56)
+	end
+
+	btn.MouseButton1Click:Connect(function()
+		setVisual(not active)
+		onToggle(active)
+	end)
+
+	return {
+		Button = btn,
+		SetState = function(s, trigger)
+			setVisual(s)
+			if trigger ~= false then
+				onToggle(s)
+			end
+		end
+	}
+end
+
+local function addAction(pageName, label, order, bgColor, onClick)
+	local page = pages[pageName]
+	local btn = Instance.new("TextButton")
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(1, -6, 0, 32)
+	btn.BackgroundColor3 = bgColor or Color3.fromRGB(58, 88, 175)
+	btn.Text = label
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 11
+	btn.Parent = page
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+	btn.MouseButton1Click:Connect(onClick)
+	return btn
+end
+
+local function addStepper(pageName, label, initVal, step, minVal, maxVal, order, onChange)
+	local page = pages[pageName]
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, -6, 0, 32)
+	row.BackgroundColor3 = Color3.fromRGB(30, 33, 44)
+	row.Parent = page
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+	local current = initVal
+	local txt = Instance.new("TextLabel")
+	txt.Size = UDim2.new(0.6, -8, 1, 0)
+	txt.Position = UDim2.fromOffset(8, 0)
+	txt.BackgroundTransparency = 1
+	txt.Text = string.format("%s: %s", label, tostring(current))
+	txt.TextColor3 = Color3.fromRGB(225, 230, 245)
+	txt.Font = Enum.Font.Gotham
+	txt.TextSize = 11
+	txt.TextXAlignment = Enum.TextXAlignment.Left
+	txt.Parent = row
+
+	local function makeStepBtn(sign, offsetX)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(26, 22)
+		b.Position = UDim2.new(1, offsetX, 0.5, -11)
+		b.BackgroundColor3 = Color3.fromRGB(52, 58, 76)
+		b.Text = sign
+		b.TextColor3 = Color3.fromRGB(255, 255, 255)
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.Parent = row
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+		return b
+	end
+
+	local subBtn = makeStepBtn("-", -60)
+	local addBtn = makeStepBtn("+", -30)
+
+	local function applyValue(newV)
+		current = math.clamp(math.floor((newV + 0.0001) * 100) / 100, minVal, maxVal)
+		txt.Text = string.format("%s: %s", label, tostring(current))
+		onChange(current)
+	end
+
+	subBtn.MouseButton1Click:Connect(function() applyValue(current - step) end)
+	addBtn.MouseButton1Click:Connect(function() applyValue(current + step) end)
+
+	return { SetValue = applyValue }
+end
+
+-- ==================== VẬT PHẨM CẦM TELEPORT (CLICK TO TP TOOL) ====================
+local tpToolToggleRef
+local currentTool
+
+local function removeTpTool()
+	if currentTool then
+		currentTool:Destroy()
+		currentTool = nil
+	end
+	local backpack = player:FindFirstChild("Backpack")
+	if backpack and backpack:FindFirstChild("Teleport Wand") then
+		backpack["Teleport Wand"]:Destroy()
+	end
+	if player.Character and player.Character:FindFirstChild("Teleport Wand") then
+		player.Character["Teleport Wand"]:Destroy()
+	end
+end
+
+local function giveTpTool()
+	removeTpTool()
+	local backpack = player:WaitForChild("Backpack")
+
+	local tool = Instance.new("Tool")
+	tool.Name = "Teleport Wand"
+	tool.RequiresHandle = true
+	tool.CanBeDropped = false
+
+	local handle = Instance.new("Part")
+	handle.Name = "Handle"
+	handle.Size = Vector3.new(0.35, 2.2, 0.35)
+	handle.Material = Enum.Material.Neon
+	handle.Color = Color3.fromRGB(115, 175, 255)
+	handle.Parent = tool
+
+	tool.Activated:Connect(function()
+		if not cfg.tpToolEnabled then return end
+		local mouse = player:GetMouse()
+		local hitPos = mouse.Hit and mouse.Hit.Position
+		if not hitPos then return end
+
+		-- Tự dò từ vị trí hiện tại tới hướng điểm bấm để tránh xuyên khối dày bất thường
+		local root = getRoot(player.Character)
+		if root then
+			local delta = hitPos - root.Position
+			if delta.Magnitude > 1 then
+				local probedPos = probeForward(root.Position, delta, math.min(delta.Magnitude, 250))
+				-- Nếu không bị chặn sát điểm bấm thì dùng hitPos
+				if (hitPos - probedPos).Magnitude < 3.5 then
+					probedPos = hitPos
+				end
+				hitPos = probedPos
+			end
+		end
+
+		local moved = safeTeleportTo(hitPos, false)
+		if moved and cfg.tpOneShot then
+			cfg.tpToolEnabled = false
+			if tpToolToggleRef then
+				tpToolToggleRef.SetState(false, false)
+			end
+			removeTpTool()
+			notify("Click TP (1 Lần)", "Đã dịch chuyển xong và tự tắt chế độ 1 lần!")
+		end
+	end)
+
+	tool.Parent = backpack
+	currentTool = tool
+end
+
+local function setTpToolEnabled(on)
+	cfg.tpToolEnabled = on
+	if on then
+		giveTpTool()
+		notify("Teleport Wand", "Đã thêm vật phẩm cầm tay vào túi đồ!")
+	else
+		removeTpTool()
+	end
+end
+
+-- ==================== ĐI XUYÊN TƯỜNG NHÍCH TỪ TỪ (STEP-PHASE) ====================
+local stepPhaseTask
+local function setStepPhase(on)
+	cfg.stepPhase = on
+	if stepPhaseTask then
+		task.cancel(stepPhaseTask)
+		stepPhaseTask = nil
+	end
+	if on then
+		stepPhaseTask = task.spawn(function()
+			while cfg.stepPhase do
+				task.wait(cfg.stepPhaseInterval)
+				local char = player.Character
+				local hum = getHum(char)
+				local root = getRoot(char)
+				if char and hum and root and hum.MoveDirection.Magnitude > 0.05 then
+					local dir = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z).Unit
+					-- Tự dò phía trước từng bước nhỏ
+					local _, _, hitInst = probeForward(root.Position, dir, cfg.stepPhaseSize + 0.8)
+					-- Chỉ thực hiện nhích xuyên tường khi đang chạm/gần vật cản phía trước
+					if hitInst then
+						local nextPos = root.Position + dir * cfg.stepPhaseSize
+						if cfg.requireLanding then
+							local ok, landPos = hasValidLanding(nextPos, char)
+							if ok then
+								root.CFrame = root.CFrame + (landPos - root.Position)
+							end
+						else
+							root.CFrame = root.CFrame + dir * cfg.stepPhaseSize
+						end
+					end
+				end
+			end
+		end)
+	end
+end
+
+-- ==================== DỊCH CHUYỂN THEO HƯỚNG (LÊN/XUỐNG/TRÁI/PHẢI/SAU) ====================
+local function teleportDirection(mode)
+	local char = player.Character
+	local root = getRoot(char)
+	if not root then return end
+
+	local dist = cfg.dirStepDist
+	local cf = root.CFrame
+	local targetVec
+
+	if mode == "UP" then
+		targetVec = root.Position + Vector3.new(0, dist, 0)
+	elseif mode == "DOWN" then
+		targetVec = root.Position + Vector3.new(0, -dist, 0)
+	elseif mode == "LEFT" then
+		local _, hitDist = probeForward(root.Position, -cf.RightVector, dist)
+		targetVec = root.Position + (-cf.RightVector.Unit) * math.max(1, hitDist)
+	elseif mode == "RIGHT" then
+		local _, hitDist = probeForward(root.Position, cf.RightVector, dist)
+		targetVec = root.Position + (cf.RightVector.Unit) * math.max(1, hitDist)
+	elseif mode == "BACK" then
+		local _, hitDist = probeForward(root.Position, -cf.LookVector, dist)
+		targetVec = root.Position + (-cf.LookVector.Unit) * math.max(1, hitDist)
+	end
+
+	if targetVec then
+		safeTeleportTo(targetVec, false)
+	end
+end
+
+-- ==================== FLY & SPRINT & INF JUMP ====================
+local flyConn, bg, bv
+local function stopFly()
+	cfg.fly = false
+	if flyConn then flyConn:Disconnect() flyConn = nil end
+	if bg then bg:Destroy() bg = nil end
+	if bv then bv:Destroy() bv = nil end
+	local hum = getHum(player.Character)
+	if hum then hum.PlatformStand = false end
+end
+
+local function startFly()
+	stopFly()
+	cfg.fly = true
+	local char = getChar()
+	local hum = getHum(char)
+	local root = getRoot(char)
+	if not hum or not root then return end
+
+	hum.PlatformStand = true
+	bg = Instance.new("BodyGyro")
+	bg.P = 9e4
+	bg.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+	bg.CFrame = root.CFrame
+	bg.Parent = root
+
+	bv = Instance.new("BodyVelocity")
+	bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+	bv.Velocity = Vector3.zero
+	bv.Parent = root
+
+	flyConn = RunService.RenderStepped:Connect(function()
+		if not cfg.fly or not root.Parent then
+			stopFly()
+			return
+		end
+		local cam = workspace.CurrentCamera
+		local move = hum.MoveDirection
+		local vel = Vector3.zero
+		if move.Magnitude > 0 then
+			vel += Vector3.new(move.X, 0, move.Z).Unit * cfg.flySpeed
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.E) then
+			vel += Vector3.new(0, cfg.flySpeed * 0.75, 0)
+		end
+		if UserInputService:IsKeyDown(Enum.KeyCode.Q) then
+			vel -= Vector3.new(0, cfg.flySpeed * 0.75, 0)
+		end
+		bv.Velocity = vel
+		bg.CFrame = cam.CFrame
+	end)
+end
+
+UserInputService.JumpRequest:Connect(function()
+	if cfg.infJump then
+		local hum = getHum(player.Character)
+		if hum then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end)
+
+-- ==================== GIÁC QUAN THỨ 6 & PHẢN XẠ DỊCH CHUYỂN BỎ CHẠY ====================
+local function findNearestThreat(myPos)
+	local nearestPlr, nearestDist, nearestPos = nil, math.huge, nil
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			local r = getRoot(plr.Character)
+			local h = getHum(plr.Character)
+			if r and h and h.Health > 0 then
+				local d = (r.Position - myPos).Magnitude
+				if d < nearestDist then
+					nearestDist = d
+					nearestPlr = plr
+					nearestPos = r.Position
+				end
+			end
+		end
+	end
+	return nearestPlr, nearestDist, nearestPos
+end
+
+local function performEvadeTeleport(threatPos)
+	if not canEvade then return end
+	local char = player.Character
+	local root = getRoot(char)
+	if not root then return end
+
+	canEvade = false
+	local awayDir = (root.Position - threatPos)
+	awayDir = Vector3.new(awayDir.X, 0, awayDir.Z)
+	if awayDir.Magnitude < 0.1 then
+		awayDir = -root.CFrame.LookVector
+	else
+		awayDir = awayDir.Unit
+	end
+
+	-- Thử nhiều góc né khác nhau để tìm vị trí có chỗ đáp chân
+	local angles = { 0, math.rad(35), math.rad(-35), math.rad(70), math.rad(-70), math.rad(110), math.rad(-110) }
+	local moved = false
+	for _, ang in ipairs(angles) do
+		local rotated = (CFrame.Angles(0, ang, 0) * CFrame.new(awayDir * 24)).Position
+		local candidate = root.Position + rotated
+		if safeTeleportTo(candidate, true) then
+			moved = true
+			notify("Phản xạ bỏ chạy!", "Đã dịch chuyển né khỏi " .. (findNearestThreat(root.Position) and "người chơi lại gần" or "vùng nguy hiểm") .. "!")
+			break
+		end
+	end
+
+	if not moved then
+		notify("Phản xạ bỏ chạy", "Không tìm thấy chỗ đáp chân an toàn để né!")
+	end
+
+	task.delay(cfg.evadeCooldown, function()
+		canEvade = true
+	end)
+end
+
+RunService.Heartbeat:Connect(function()
+	local char = player.Character
+	local hum = getHum(char)
+	local root = getRoot(char)
+	if not char or not hum or not root then return end
+
+	if cfg.autoSprint and not cfg.fly then
+		local targetSpeed = hum.MoveDirection.Magnitude > 0 and math.max(cfg.walkSpeed, 28) or cfg.walkSpeed
+		if hum.WalkSpeed ~= targetSpeed then
+			hum.WalkSpeed = targetSpeed
+		end
+	end
+
+	if cfg.sixthSense or cfg.evadeReflex then
+		local plr, dist, pPos = findNearestThreat(root.Position)
+		if plr and pPos then
+			if cfg.sixthSense and dist <= cfg.senseRadius and (os.clock() - lastSenseAlert) > 2.2 then
+				lastSenseAlert = os.clock()
+				notify("👁️ Giác quan thứ 6!", string.format("%s đang cách bạn %d studs!", plr.DisplayName, math.floor(dist)))
+			end
+			if cfg.evadeReflex and dist <= cfg.evadeTriggerDist and canEvade then
+				performEvadeTeleport(pPos)
+			end
+		end
+	end
+end)
+
+-- ==================== HITBOX, ESP, INVISIBLE & EXTRAS ====================
+local hitboxConn, originalSizes = nil, {}
+local function restoreHitboxes()
+	for part, data in pairs(originalSizes) do
+		if part and part.Parent then
+			pcall(function()
+				part.Size = data.Size
+				part.Transparency = data.Transparency
+				part.CanCollide = data.CanCollide
+			end)
+		end
+	end
+	table.clear(originalSizes)
+end
+
+local function setHitboxEnabled(on)
+	cfg.hitboxEnabled = on
+	if hitboxConn then hitboxConn:Disconnect() hitboxConn = nil end
+	if on then
+		hitboxConn = RunService.Heartbeat:Connect(function()
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= player and plr.Character then
+					local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+					if hrp and hrp:IsA("BasePart") then
+						if not originalSizes[hrp] then
+							originalSizes[hrp] = { Size = hrp.Size, Transparency = hrp.Transparency, CanCollide = hrp.CanCollide }
+						end
+						hrp.Size = Vector3.new(cfg.hitboxSize, cfg.hitboxSize, cfg.hitboxSize)
+						hrp.Transparency = cfg.hitboxTransparency
+						hrp.CanCollide = false
+					end
+				end
+			end
+		end)
+	else
+		restoreHitboxes()
+	end
+end
+
+local espMap, espConn = {}, nil
+local function clearESP()
+	for _, item in pairs(espMap) do
+		if item.Highlight then item.Highlight:Destroy() end
+		if item.Tag then item.Tag:Destroy() end
+	end
+	table.clear(espMap)
+end
+
+local function setESPEnabled(on)
+	cfg.espEnabled = on
+	if espConn then espConn:Disconnect() espConn = nil end
+	if on then
+		espConn = RunService.RenderStepped:Connect(function()
+			local myRoot = getRoot(player.Character)
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= player and plr.Character then
+					local head = plr.Character:FindFirstChild("Head") or getRoot(plr.Character)
+					if head then
+						local entry = espMap[plr]
+						if not entry or entry.Char ~= plr.Character then
+							if entry then
+								if entry.Highlight then entry.Highlight:Destroy() end
+								if entry.Tag then entry.Tag:Destroy() end
+							end
+							local hl = Instance.new("Highlight")
+							hl.Adornee = plr.Character
+							hl.FillColor = Color3.fromRGB(255, 85, 115)
+							hl.OutlineColor = Color3.fromRGB(255, 230, 235)
+							hl.FillTransparency = 0.65
+							hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+							hl.Parent = gui
+
+							local bb = Instance.new("BillboardGui")
+							bb.Adornee = head
+							bb.Size = UDim2.fromOffset(140, 34)
+							bb.StudsOffset = Vector3.new(0, 2.5, 0)
+							bb.AlwaysOnTop = true
+							bb.Parent = gui
+
+							local lbl = Instance.new("TextLabel")
+							lbl.Size = UDim2.fromScale(1, 1)
+							lbl.BackgroundTransparency = 1
+							lbl.TextColor3 = Color3.fromRGB(255, 240, 245)
+							lbl.TextStrokeTransparency = 0.25
+							lbl.Font = Enum.Font.GothamBold
+							lbl.TextSize = 12
+							lbl.Parent = bb
+
+							entry = { Char = plr.Character, Highlight = hl, Tag = bb, Label = lbl }
+							espMap[plr] = entry
+						end
+						local distStr = ""
+						local tRoot = getRoot(plr.Character)
+						if myRoot and tRoot then
+							distStr = string.format(" [%d]", math.floor((myRoot.Position - tRoot.Position).Magnitude))
+						end
+						entry.Label.Text = plr.DisplayName .. distStr
+					end
+				end
+			end
+		end)
+	else
+		clearESP()
+	end
+end
+
+local invConn
+local function setInvisible(on)
+	cfg.invisible = on
+	local char = player.Character
+	local hum = getHum(char)
+	local root = getRoot(char)
+	if char then
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+				p.LocalTransparencyModifier = on and 0.65 or 0
+			end
+		end
+	end
+	if invConn then invConn:Disconnect() invConn = nil end
+	if on and root and hum then
+		invConn = RunService.Heartbeat:Connect(function()
+			if not cfg.invisible or not root.Parent or not hum.Parent then return end
+			local shift = CFrame.new(0, -150000, 0)
+			local baseCF = root.CFrame
+			root.CFrame = baseCF * shift
+			hum.CameraOffset = (baseCF * shift):ToObjectSpace(baseCF).Position
+			RunService.RenderStepped:Wait()
+			if root.Parent then
+				root.CFrame = baseCF
+				hum.CameraOffset = Vector3.zero
+			end
+		end)
+	elseif hum then
+		hum.CameraOffset = Vector3.zero
+	end
+end
+
+local spinConn
+local function setSpinFun(on)
+	cfg.spinFun = on
+	if spinConn then spinConn:Disconnect() spinConn = nil end
+	if on then
+		spinConn = RunService.RenderStepped:Connect(function(dt)
+			local root = getRoot(player.Character)
+			if root then
+				root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(360) * dt, 0)
+			end
+		end)
+	end
+end
+
+local function setFullbright(on)
+	cfg.fullbright = on
+	if on then
+		Lighting.Brightness = 2.5
+		Lighting.GlobalShadows = false
+		Lighting.ClockTime = 14
+	else
+		Lighting.Brightness = 1
+		Lighting.GlobalShadows = true
+	end
+end
+
+player.Idled:Connect(function()
+	if cfg.antiAfk then
+		local vu = game:GetService("VirtualUser")
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.zero)
+	end
+end)
+
+-- ==================== ĐIỀN CÁC NÚT VÀO TỪNG TAB ====================
+-- Tab TP
+tpToolToggleRef = addToggle("TP", "Vật phẩm Click TP", 1, false, setTpToolEnabled)
+addToggle("TP", "Chế độ 1 Lần (Tắt=ON/OFF)", 2, true, function(s)
+	cfg.tpOneShot = s
+end)
+addToggle("TP", "Kiểm tra chỗ đáp chân", 3, true, function(s)
+	cfg.requireLanding = s
+end)
+addStepper("TP", "Khoảng cách hướng", cfg.dirStepDist, 4, 4, 100, 4, function(v)
+	cfg.dirStepDist = v
+end)
+addAction("TP", "⬆ Dịch chuyển LÊN", 5, Color3.fromRGB(55, 110, 185), function() teleportDirection("UP") end)
+addAction("TP", "⬇ Dịch chuyển XUỐNG", 6, Color3.fromRGB(55, 110, 185), function() teleportDirection("DOWN") end)
+addAction("TP", "⬅ Dịch chuyển TRÁI", 7, Color3.fromRGB(55, 110, 185), function() teleportDirection("LEFT") end)
+addAction("TP", "➡ Dịch chuyển PHẢI", 8, Color3.fromRGB(55, 110, 185), function() teleportDirection("RIGHT") end)
+addAction("TP", "↩ Dịch chuyển SAU", 9, Color3.fromRGB(55, 110, 185), function() teleportDirection("BACK") end)
+addAction("TP", "🎯 TP tới người gần nhất", 10, Color3.fromRGB(115, 75, 175), function()
+	local root = getRoot(player.Character)
+	if not root then return end
+	local _, _, pos = findNearestThreat(root.Position)
+	if pos then
+		safeTeleportTo(pos + Vector3.new(0, 0, -4), false)
+	else
+		notify("TP", "Không tìm thấy người chơi nào khác!")
+	end
+end)
+
+-- Tab Move
+addToggle("Move", "Xuyên tường nhích từ từ", 1, false, setStepPhase)
+addStepper("Move", "Bước nhích (studs)", cfg.stepPhaseSize, 0.5, 0.5, 8, 2, function(v)
+	cfg.stepPhaseSize = v
+end)
+addToggle("Move", "Fly (E/Q)", 3, false, function(s) if s then startFly() else stopFly() end end)
+addToggle("Move", "Infinite Jump", 4, false, function(s) cfg.infJump = s end)
+addToggle("Move", "Auto Sprint", 5, false, function(s) cfg.autoSprint = s end)
+addStepper("Move", "Fly Speed", cfg.flySpeed, 15, 15, 250, 6, function(v) cfg.flySpeed = v end)
+addStepper("Move", "WalkSpeed", cfg.walkSpeed, 8, 16, 200, 7, function(v)
+	cfg.walkSpeed = v
+	local hum = getHum(player.Character)
+	if hum then hum.WalkSpeed = v end
+end)
+addStepper("Move", "JumpPower", cfg.jumpPower, 15, 30, 250, 8, function(v)
+	cfg.jumpPower = v
+	local hum = getHum(player.Character)
+	if hum then
+		hum.UseJumpPower = true
+		hum.JumpPower = v
+	end
+end)
+
+-- Tab Sense (Giác quan thứ 6 & Phản xạ bỏ chạy)
+addToggle("Sense", "👁️ Giác quan thứ 6", 1, false, function(s) cfg.sixthSense = s end)
+addStepper("Sense", "Bán kính cảnh báo", cfg.senseRadius, 5, 10, 150, 2, function(v) cfg.senseRadius = v end)
+addToggle("Sense", "🏃 Phản xạ TP bỏ chạy", 3, false, function(s) cfg.evadeReflex = s end)
+addStepper("Sense", "Ngưỡng kích hoạt né", cfg.evadeTriggerDist, 5, 8, 80, 4, function(v) cfg.evadeTriggerDist = v end)
+
+-- Tab Hit/ESP
+addToggle("Hit/ESP", "Player ESP", 1, false, setESPEnabled)
+addToggle("Hit/ESP", "Hitbox Expander", 2, false, setHitboxEnabled)
+addStepper("Hit/ESP", "Hitbox Size", cfg.hitboxSize, 3, 4, 30, 3, function(v) cfg.hitboxSize = v end)
+addStepper("Hit/ESP", "Transparency", cfg.hitboxTransparency, 0.1, 0.1, 0.95, 4, function(v) cfg.hitboxTransparency = v end)
+addAction("Hit/ESP", "Khôi phục Hitbox gốc", 5, Color3.fromRGB(115, 75, 165), restoreHitboxes)
+
+-- Tab Extra
+addToggle("Extra", "Invisible Mode", 1, false, setInvisible)
+addToggle("Extra", "Fullbright", 2, false, setFullbright)
+addToggle("Extra", "Spin Fun", 3, false, setSpinFun)
+addToggle("Extra", "Anti-AFK", 4, false, function(s) cfg.antiAfk = s end)
+addStepper("Extra", "Camera FOV", cfg.fov, 10, 50, 120, 5, function(v)
+	cfg.fov = v
+	workspace.CurrentCamera.FieldOfView = v
+end)
+addAction("Extra", "📍 Lưu Checkpoint", 6, Color3.fromRGB(52, 125, 165), function()
+	local root = getRoot(player.Character)
+	if root then
+		cfg.checkpoint = root.CFrame.Position
+		notify("Checkpoint", "Đã lưu tọa độ!")
+	end
+end)
+addAction("Extra", "🚀 TP về Checkpoint", 7, Color3.fromRGB(64, 145, 105), function()
+	if cfg.checkpoint then
+		safeTeleportTo(cfg.checkpoint, false)
+	else
+		notify("Checkpoint", "Chưa lưu điểm nào!")
+	end
+end)
+addAction("Extra", "🔄 Reset tất cả", 8, Color3.fromRGB(175, 75, 65), function()
+	stopFly()
+	setStepPhase(false)
+	setHitboxEnabled(false)
+	setESPEnabled(false)
+	setInvisible(false)
+	setSpinFun(false)
+	setFullbright(false)
+	removeTpTool()
+	cfg.tpToolEnabled = false
+	cfg.sixthSense = false
+	cfg.evadeReflex = false
+	cfg.infJump = false
+	cfg.autoSprint = false
+	cfg.fov = 70
+	workspace.CurrentCamera.FieldOfView = 70
+	local hum = getHum(player.Character)
+	if hum then
+		hum.WalkSpeed = 16
+		hum.JumpPower = 50
+	end
+	notify("Reset", "Đã đưa mọi cài đặt về mặc định!")
+end)
+
+-- ==================== BONG BÓNG & PHÍM TẮT ====================
+local function setMenuOpen(open)
+	cfg.menuOpen = open
+	main.Visible = open
+	bubble.Visible = not open
+end
+
+hideToBubbleBtn.MouseButton1Click:Connect(function() setMenuOpen(false) end)
+bubble.MouseButton1Click:Connect(function() setMenuOpen(true) end)
+
+closeAllBtn.MouseButton1Click:Connect(function()
+	stopFly()
+	setStepPhase(false)
+	setHitboxEnabled(false)
+	setESPEnabled(false)
+	setInvisible(false)
+	setSpinFun(false)
+	setFullbright(false)
+	removeTpTool()
+	workspace.CurrentCamera.FieldOfView = 70
+	if fxFolder then fxFolder:Destroy() end
+	gui:Destroy()
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		setMenuOpen(not cfg.menuOpen)
+	end
+end)
+
+player.CharacterAdded:Connect(function(char)
+	task.wait(0.6)
+	local hum = getHum(char)
+	if hum then
+		hum.WalkSpeed = cfg.walkSpeed
+		hum.UseJumpPower = true
+		hum.JumpPower = cfg.jumpPower
+	end
+	if cfg.tpToolEnabled then giveTpTool() end
+	if cfg.fly then startFly() end
+	if cfg.stepPhase then setStepPhase(true) end
+	if cfg.invisible then setInvisible(true) end
+	if cfg.spinFun then setSpinFun(true) end
+end)
+
+selectTab("TP")
+notify("Move Hub V6", "Đã thêm Click TP Tool, Step-Phase, Landing Check, 6th Sense & Evade!")
